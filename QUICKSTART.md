@@ -30,8 +30,8 @@ cp .env.example .env
 
 ### 2.2 编辑 `.env` 文件
 ```bash
-# 必需：创意生成 API
-SILICON_KEY=sk-xxxxxxxxxxxxxxxx  # DeepSeek API Key
+# 必需：Qwen3-VL 多模态理解 + DeepSeek 备份
+SILICON_KEY=sk-xxxxxxxxxxxxxxxx  # SiliconFlow API Key (Qwen3-VL + DeepSeek)
 
 # 必需：免费评分 API（2000次/天）
 MODELSCOPE_KEY=xxxxxxxx  # ModelScope API Key
@@ -41,7 +41,7 @@ SILICONFLOW_KEY=sk-xxxxxxxx
 ```
 
 **获取密钥：**
-- DeepSeek: https://platform.deepseek.com/
+- SiliconFlow (Qwen3-VL): https://cloud.siliconflow.cn/
 - ModelScope: https://modelscope.cn/my/myaccesstoken
 
 ---

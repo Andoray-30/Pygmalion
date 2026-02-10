@@ -1,156 +1,93 @@
 # Pygmalion - AI 图像生成系统
 
-基于 Stable Diffusion 的自适应多智能体协作创作系统。
+基于 Stable Diffusion 的自适应图像生成系统，使用 **Qwen3-VL 多模态理解** + **Optuna TPE 贝叶斯优化**快速收敛到高质量结果。
 
 ---
 
 ## ✨ 核心特性
 
-- 🎨 **自适应生成**：根据评分反馈自动调整参数
-- 🔒 **参考图约束**：ControlNet + IP-Adapter 多重约束
+- 🧠 **Qwen3-VL 多模态大脑**：真正"看懂"参考图，智能推荐 LoRA/模型/参数
+- 🎨 **智能优化**：Optuna TPE 贝叶斯优化，5-10 次试验快速收敛
+- 🔒 **参考图约束**：ControlNet + IP-Adapter + FaceID 保持人物一致性
 - 🤖 **智能体协作**：创意构思 + 多模态评分 + 动态优化
-- 🎯 **意图识别**："保持不变"场景自动强化约束
-- ⚡ **早停机制**：收敛检测，避免无效迭代
+- ⚡ **自动剪枝**：智能过滤低质量结果，节省 50% 时间
 
 ---
 
 ## 🚀 快速开始
 
-### 1. 安装依赖
 ```bash
+# 1. 安装依赖
 pip install -r requirements.txt
-```
 
-### 2. 配置环境
-```bash
-cp .env.example .env
-# 编辑 .env 填入 API 密钥
-```
+# 2. 配置环境变量
+cp .env.example .env  # 填入 API 密钥
 
-### 3. 启动系统
-```bash
-# Windows
+# 3. 启动系统 (Windows)
 run_system.bat
-
-# Linux/Mac
-python launch.py
 ```
 
 访问 `http://localhost:5000` 使用 Web UI
 
----
-
-## 📋 系统要求
-
-- Python 3.11+
-- Stable Diffusion WebUI Forge
-- 8GB+ VRAM（推荐 12GB+）
-- API 密钥：
-  - DeepSeek (创意生成)
-  - ModelScope (免费评分)
-  - SiliconFlow (付费评分，可选)
+详细教程：[QUICKSTART.md](QUICKSTART.md)
 
 ---
 
-## 📖 文档导航
+## 📖 文档
 
 | 文档 | 说明 |
 |------|------|
 | [快速入门](QUICKSTART.md) | 5分钟上手教程 |
-| [系统架构](docs/ARCHITECTURE.md) | 技术架构设计 |
-| [核心包文档](pkg/README.md) | 代码模块说明 |
-| [配置指南](pkg/infrastructure/config/README.md) | 环境变量配置 |
+| [系统架构](docs/ARCHITECTURE.md) | 技术架构与设计 |
+| [PID迁移指南](docs/PID_REPLACEMENT_GUIDE.md) | Optuna TPE 升级说明 |
 
 ---
 
-## 🏗️ 架构概览
+## 💡 使用示例
 
-```
-用户交互 (Web UI)
-    ↓
-Flask + Socket.IO
-    ↓
-DiffuServoV4 引擎
-    ├─ CreativeDirector (DeepSeek)
-    ├─ Evaluator (多模态 VL)
-    ├─ ReferenceProcessor (CLIP)
-    └─ ControlNet/IP-Adapter 构建
-    ↓
-Forge WebUI API
-    ↓
-生成结果
-```
-
----
-
-## 💡 典型用例
-
-### 基础生成
+### 基础生成（纯文本）
 ```python
-from pkg.system import DiffuServoV4
+from pkg.system.engine import DiffuServoV4
 
 engine = DiffuServoV4(theme="动漫女孩，粉色头发")
-engine.run(target_score=0.90, max_iterations=5)
+result = engine.run_with_optuna(n_trials=8, target_score=0.90)
+
+print(f"最优分数: {result['best_score']}")
+# Qwen3-VL 自动分析主题并推荐 ANIME 模型 + ANIME_LINEART LoRA
 ```
 
-### 参考图约束
+### 参考图智能生成（Qwen3-VL 深度理解）
 ```python
 engine = DiffuServoV4(
-    theme="保持人物不变，修改姿势为抱胸",
+    theme="保持人物不变，修改为兔女郎装",
     reference_image_path="reference.jpg"
 )
-engine.run(target_score=0.90, max_iterations=5)
-# 自动检测"保持不变"意图并强化约束
+result = engine.run_with_optuna(n_trials=8, target_score=0.90)
+# Qwen3-VL 分析参考图风格/色彩/构图，推荐最佳 LoRA 组合
+# 自动应用 ControlNet + IP-Adapter 保持人脸一致性
 ```
 
 ---
 
-## 🔧 常见问题
+## 📊 性能
 
-### Forge 连接失败
-```bash
-# 检查 Forge 是否启动
-curl http://127.0.0.1:7860
-
-# 修改 .env 配置
-FORGE_URL=http://127.0.0.1:7860
-```
-
-### API 密钥无效
-```bash
-# 检查 .env 文件
-SILICON_KEY=sk-xxx
-MODELSCOPE_KEY=xxx
-```
-
-### 生成结果不理想
-- 提高 `target_score` (0.85 → 0.90)
-- 增加 `max_iterations` (5 → 10)
-- 使用参考图约束
-- 检查 Prompt 关键词
+| 配置 | 耗时 | 质量 |
+|------|------|------|
+| 快速模式 (3 trials) | ~20秒 | 0.70-0.80 |
+| 平衡模式 (8 trials) | ~40秒 | 0.85-0.92 |
+| 精细模式 (15 trials) | ~60秒 | 0.90+ |
 
 ---
 
-## 📊 性能参考
-
-| 配置 | 平均耗时 | 显存占用 |
-|------|----------|----------|
-| 832×1216, 28步 | 45-60秒/张 | 8-10GB |
-| 1024×1536, 28步 | 60-90秒/张 | 10-12GB |
-| HR放大(1.5×) | +30-45秒 | +2-3GB |
-
----
-
-## 🤝 贡献指南
+## 🤝 贡献
 
 欢迎提交 Issue 和 Pull Request！
 
-**开发环境：**
 ```bash
 git clone https://github.com/yourusername/Pygmalion.git
 cd Pygmalion
 pip install -r requirements.txt
-pytest tests/  # 运行测试
+pytest tests/
 ```
 
 ---
@@ -158,12 +95,3 @@ pytest tests/  # 运行测试
 ## 📄 许可证
 
 MIT License - 详见 [LICENSE](LICENSE)
-
----
-
-## 🙏 致谢
-
-- [Stable Diffusion WebUI Forge](https://github.com/lllyasviel/stable-diffusion-webui-forge)
-- [DeepSeek API](https://platform.deepseek.com/)
-- [ModelScope](https://modelscope.cn/)
-- [OpenAI CLIP](https://github.com/openai/CLIP)

@@ -86,14 +86,12 @@ BASE_MODELS = {
 MODEL_SWITCH_SCORE_THRESHOLD = _get_float("MODEL_SWITCH_SCORE_THRESHOLD", 0.78)
 MODEL_SWITCH_MIN_ITERATIONS = _get_int("MODEL_SWITCH_MIN_ITERATIONS", 5)  # 最少探索5次才允许切换
 
-# 🎨 LoRA 资源库 (分为 STYLES 和 ENHANCERS)
-# 已根据 Forge/webui/models/Lora 目录下的实际模型进行同步
+# 🎨 LoRA 资源库 (基于 Forge/webui/models/Lora 实际文件)
 LORA_LIBRARY = {
     "STYLES": {
         "CYBERPUNK": {"file": "cyberpunk_edgerunners_style_sdxl", "weight": 0.8, "trigger": "cyberpunk style, neon lights"},
         "ANIME_LINEART": {"file": "LineAniRedmondV2-Lineart-LineAniAF", "weight": 0.7, "trigger": "lineart, cel shaded"},
         "PHOTOREALISTIC": {"file": "style_lora_realis", "weight": 0.8, "trigger": "raw photo, highly detailed"},
-        "STUDIO_PORTRAIT": {"file": "studio_portrait_xl", "weight": 0.75, "trigger": "studio lighting, bokeh"}
     },
     "ENHANCERS": {
         "DETAIL": {"file": "xl_more_art-full_v1", "weight": 0.5, "trigger": "detailed, masterpiece"},

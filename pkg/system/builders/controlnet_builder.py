@@ -196,7 +196,7 @@ class ControlNetBuilder:
 
     def _get_model_name(self, cn_type):
         """
-        获取ControlNet模型名称
+        获取SDXL兼容的ControlNet模型名称
 
         Args:
             cn_type: ControlNet类型
@@ -204,18 +204,15 @@ class ControlNetBuilder:
         Returns:
             str: 模型文件名
         """
-        # SDXL ControlNet模型命名
+        # 注意：SDXL 底模必须搭配相应的 SDXL ControlNet 模型
         model_map = {
-            "canny": "control_v11p_sd15_canny",
-            "depth": "control_v11f1p_sd15_depth",
-            "normal": "control_v11p_sd15_normalbae",
-            "openpose": "control_v11p_sd15_openpose",
-            "mlsd": "control_v11p_sd15_mlsd",
-            "scribble": "control_v11p_sd15_scribble",
-            "seg": "control_v11p_sd15_seg",
-            "tile": "control_v11f1e_sd15_tile",
+            "canny": "diffusion_pytorch_model", # 探测到目录下存在该文件，通常为SDXL-Canny
+            "openpose": "OpenPoseXL2",          # 探测到目录下存在的SDXL姿态模型
+            "depth": "diffusion_pytorch_model",  # 备接
         }
-        return model_map.get(cn_type, f"control_v11p_sd15_{cn_type}")
+        
+        # 如果类型在映射中，返回映射值，否则尝试添加 XL 后缀兜底
+        return model_map.get(cn_type, f"{cn_type}XL")
 
     @classmethod
     def list_supported_types(cls):

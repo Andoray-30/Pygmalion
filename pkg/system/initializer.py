@@ -14,10 +14,10 @@ class EngineInitializer:
     @staticmethod
     def initialize_reference_model(brain, theme, reference_image_path):
         """
-        初始化参考图模型选择和相关属性
+        初始化参考图模型选择和相关属性 - 现在优先使用 Qwen3-VL
         
         Args:
-            brain: CreativeDirector 实例
+            brain: 创意决策引擎实例（Qwen3VLCreativeDirector 或 CreativeDirector）
             theme: 用户主题
             reference_image_path: 参考图路径
             
@@ -32,37 +32,54 @@ class EngineInitializer:
         }
 
         if not reference_image_path:
-            # 无参考图时使用 DeepSeek 推荐
-            print(f"\n🔍 分析主题并选择最佳模型...")
-            model_recommendation = brain.analyze_theme_and_recommend_model(theme)
-            result["initial_model_choice"] = model_recommendation.get("model", "PREVIEW")
+            # 无参考图时使用 Qwen3-VL 的纯文本分析
+            print(f"\n🔍 [Qwen3-VL] 分析主题并选择最佳模型...")
+            try:
+                strategy = brain.analyze_theme_with_vision(theme, reference_image_path=None)
+                if strategy:
+                    result["initial_model_choice"] = strategy.get("base_model", "PREVIEW")
+                    print(f"✅ 模型选择: {result['initial_model_choice']}")
+            except Exception as e:
+                print(f"⚠️ Qwen3-VL 分析失败: {e}，使用默认PREVIEW")
             return result
 
-        # 有参考图时优先执行多模态分析
+        # 有参考图时优先使用 Qwen3-VL 深度多模态分析
         try:
-            print(f"\n🔍 [优先] 分析参考图风格...")
-            analysis = analyze_reference_style_with_multimodal(reference_image_path)
-            result["reference_style_analysis"] = analysis
-
-            recommended_model = analysis.get("recommended_model", "PREVIEW")
-            style_category = analysis.get("style_category", "unknown")
-            confidence = analysis.get("confidence", 0.0)
-
-            if recommended_model in ["ANIME", "RENDER"]:
+            print(f"\n🔍 [Qwen3-VL 多模态] 深度分析参考图和主题...")
+            strategy = brain.analyze_theme_with_vision(theme, reference_image_path=reference_image_path)
+            
+            if strategy:
+                recommended_model = strategy.get("base_model", "PREVIEW")
                 result["initial_model_choice"] = recommended_model
-                result["model_locked"] = True
+                result["model_locked"] = True  # 基于参考图的推荐通常更可靠
                 result["locked_model"] = recommended_model
-                print(f"🔒 [多模态锁定] {recommended_model} 模型 ({style_category}, {confidence:.0%}置信度)")
+                
+                reason = strategy.get("model_reason", "Qwen3-VL 多模态分析")
+                print(f"🔒 [Qwen3-VL 锁定] 模型: {recommended_model}")
+                print(f"   理由: {reason}")
+                
+                # 保存分析结果供后续使用
+                result["reference_style_analysis"] = strategy
             else:
-                # 如果多模态不确定，才使用 DeepSeek 推荐
-                print(f"\n🔍 多模态分析不确定，使用DeepSeek推荐...")
-                model_recommendation = brain.analyze_theme_and_recommend_model(theme)
-                result["initial_model_choice"] = model_recommendation.get("model", "PREVIEW")
+                print(f"⚠️ Qwen3-VL 分析返回空结果，回退多模态传统分析...")
+                analysis = analyze_reference_style_with_multimodal(reference_image_path)
+                result["reference_style_analysis"] = analysis
+                recommended_model = analysis.get("recommended_model", "PREVIEW")
+                if recommended_model in ["ANIME", "RENDER"]:
+                    result["initial_model_choice"] = recommended_model
+                    result["model_locked"] = True
 
         except Exception as e:
-            print(f"⚠️ 多模态分析失败: {e}，回退到DeepSeek推荐")
-            model_recommendation = brain.analyze_theme_and_recommend_model(theme)
-            result["initial_model_choice"] = model_recommendation.get("model", "PREVIEW")
+            print(f"⚠️ Qwen3-VL 多模态分析失败: {e}，回退传统方式...")
+            try:
+                analysis = analyze_reference_style_with_multimodal(reference_image_path)
+                result["reference_style_analysis"] = analysis
+                recommended_model = analysis.get("recommended_model", "PREVIEW")
+                if recommended_model in ["ANIME", "RENDER"]:
+                    result["initial_model_choice"] = recommended_model
+                    result["model_locked"] = True
+            except Exception as e2:
+                print(f"⚠️ 所有分析均失败，使用默认 PREVIEW: {e2}")
 
         return result
 
