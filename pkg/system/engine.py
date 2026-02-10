@@ -10,6 +10,8 @@ import base64
 import random
 import datetime
 import re
+import optuna
+from typing import Dict, Any, Optional
 from pkg.infrastructure.config import (
         FORGE_URL,
         TARGET_SCORE,
@@ -24,12 +26,15 @@ from pkg.infrastructure.config import (
         MODEL_SWITCH_MIN_ITERATIONS,
 )
 from pkg.system.modules.creator import CreativeDirector
+from pkg.system.modules.qwen3_director import Qwen3VLCreativeDirector
 from pkg.system.modules.evaluator import rate_image
 from pkg.infrastructure.health import check_forge_health
 from pkg.infrastructure.utils import compute_gradient
-from pkg.system.builders import ControlNetBuilder
+from pkg.system.builders import ControlNetBuilder, LoRABuilder, IPAdapterBuilder
 from pkg.system.modules.reference import analyze_reference_style_with_multimodal
+from pkg.system.modules.vision_analyzer import MultmodalVisionAnalyzer
 from pkg.system.initializer import EngineInitializer
+from pkg.system.strategies.optuna_optimizer import OptunaParameterOptimizer, OptunaParameterOptimizer_WithConstraints
 
 OUTPUT_DIR = "evolution_history"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -45,12 +50,22 @@ class DiffuServoV4:
     STATE_CONVERGED = "CONVERGED" # 收敛成功
     
     def __init__(self, theme="enchanted forest", reference_image_path=None):
-        # 🧠 初始化创意大脑
-        self.brain = CreativeDirector()
+        # 🧠 初始化创意引擎 - 使用 Qwen3-VL 进行多模态理解
+        # 同时保留 DeepSeek 作为备选
+        self.brain = Qwen3VLCreativeDirector()  # 主创意决策引擎
+        self.brain_backup = CreativeDirector()  # 备选创意引擎
         self.theme = theme
         self.reference_image_path = reference_image_path
         self.reference_fusion = None
         self.user_request = theme
+        
+        # 🎨 初始化构建器
+        self.lora_builder = LoRABuilder()
+        self.cn_builder = ControlNetBuilder()
+        self.ipadapter_builder = IPAdapterBuilder()
+        
+        # 🧠 初始化多模态视觉分析器（用于参考图深度理解）
+        self.vision_analyzer = MultmodalVisionAnalyzer()
         
         # 🎯 初始化参考图和模型选择
         init_result = EngineInitializer.initialize_reference_model(
@@ -112,10 +127,7 @@ class DiffuServoV4:
         self.has_switched_to_render = False  # 单向阀：防止反复切换显存抖动
         self.model_switch_timestamp = None   # 记录切换时间用于性能分析
         
-        # �🔵 自适应学习率
-        self.Kp_steps = 1.5
-        self.Kp_cfg = 0.6
-        self.adaptive_factor = 1.0
+
         self.heartbeat_interval = max(1, FORGE_HEARTBEAT_INTERVAL)
 
         # 🩺 启动前快速健康检查
@@ -181,66 +193,7 @@ class DiffuServoV4:
         
         return False
     
-    def adaptive_control(self, result):
-        """自适应P-Control（依赖 run() 中的 score_buffer.append）"""
-        current_score = result.get('final_score', 0)
-        concept = result.get('concept_score', 0)
-        quality = result.get('quality_score', 0)
-        
-        # 注意：score_buffer 在 run() 方法中追加，此处不重复追加（避免梯度污染）
-        avg_grad, volatility = compute_gradient(self.score_buffer)
-        
-        # 🔑 自适应学习率调整
-        if avg_grad > 0.05:
-            self.adaptive_factor = min(1.5, self.adaptive_factor + 0.1)
-            print("📈 分数改进中，提升学习率因子: %.2f" % self.adaptive_factor)
-        elif avg_grad < -0.03:
-            self.adaptive_factor = max(0.5, self.adaptive_factor - 0.15)
-            print("📉 分数恶化，降低学习率因子: %.2f" % self.adaptive_factor)
-        
-        if volatility > 0.1 and len(self.score_buffer) >= 3:
-            print("⚠️ 检测到参数振荡，停止调参，只改Seed")
-            self.state = self.STATE_FINETUNE
-            self.params['seed'] = random.randint(1, 9999999999)
-            return
-        
-        error = self.target_score - current_score
-        
-        if self.state == self.STATE_INIT:
-            print("🔄 初始化阶段，Reroll Seed")
-            self.params['seed'] = random.randint(1, 9999999999)
-        
-        elif self.state == self.STATE_EXPLORE:
-            if quality < concept:
-                step_delta = error * self.Kp_steps * self.adaptive_factor
-                self.params['steps'] = min(8, max(4, int(self.params['steps'] + max(1, step_delta))))
-                
-                cfg_delta = error * self.Kp_cfg * self.adaptive_factor
-                self.params['cfg_scale'] = min(2.5, max(1.0, self.params['cfg_scale'] + cfg_delta))
-                print("🔧 [EXPLORE] 调整: steps→%d, cfg→%.2f" % (self.params['steps'], self.params['cfg_scale']))
-            else:
-                if "vivid" not in self.params['prompt']:
-                    self.params['prompt'] += ", vivid colors, cinematic lighting"
-                print("🔧 [EXPLORE] 增强Prompt语义")
-            
-            self.params['seed'] = random.randint(1, 9999999999)
-        
-        elif self.state == self.STATE_OPTIMIZE:
-            # 【关键纠正】SDXL Turbo是1-step优化模型，增加steps会降低质量！保持步数不变
-            # 改为在HR维度进行调整（CFG调整过于激进，禁用）
-            if quality < 0.85:
-                self.params['hr_second_pass_steps'] = min(6, self.params['hr_second_pass_steps'] + 1)
-                print("🔧 [OPTIMIZE] 增加HR第二遍步数→%d" % self.params['hr_second_pass_steps'])
-            
-            if avg_grad < 0.02 and self.params.get('hr_scale', 1.0) < 1.8:
-                self.params['hr_scale'] = min(1.8, self.params['hr_scale'] + 0.1)
-                print("🔧 [OPTIMIZE] 提升HR倍率→%.1f" % self.params['hr_scale'])
-            
-            self.params['seed'] = random.randint(1, 9999999999)
-        
-        elif self.state == self.STATE_FINETUNE:
-            print("🎯 [FINETUNE] 锁定参数，Reroll Seed")
-            self.params['seed'] = random.randint(1, 9999999999)
+
     
     def check_convergence(self, current_score):
         """收敛检测"""
@@ -292,16 +245,21 @@ class DiffuServoV4:
                     self.reference_controlnet_weight = 1.3
                     print("🔒 检测到反馈中的\"保持不变\"意图，已强化参考约束")
         
-        # 🎯 [核心改进] 如果收到重大用户建议，尝试重新分析模型意图
+        # 🎯 [核心改进] 使用 Qwen3-VL 进行深度主题分析（比 DeepSeek 更强的多模态能力）
         if external_suggestion and len(external_suggestion) > 10:
-            print(f"🔄 [动态分析] 收到重大反馈，尝试重新评估模型建议...")
-            re_rec = self.brain.analyze_theme_and_recommend_model(f"{self.theme} (Feedback: {external_suggestion})")
-            new_model = re_rec.get("model", "PREVIEW")
-            if self.model_locked:
-                print(f"🔒 [模型锁定] 已锁定为 {self.locked_model}，忽略反馈切换到 {new_model}")
-            elif new_model != self.initial_model_choice:
-                print(f"🎯 [模型切换] 从 {self.initial_model_choice} 切换到 {new_model} 以响应反馈")
-                self.initial_model_choice = new_model
+            print(f"🔄 [Qwen3-VL 动态分析] 收到重大反馈，使用 Qwen3-VL 重新评估...")
+            try:
+                strategy = self.brain.analyze_theme_with_vision(
+                    f"{self.theme} (Feedback: {external_suggestion})",
+                    reference_image_path=reference_image_path if external_suggestion else None
+                )
+                if strategy:
+                    new_model = strategy.get("base_model", "PREVIEW")
+                    if not self.model_locked and new_model != self.initial_model_choice:
+                        print(f"🎯 [模型切换] 从 {self.initial_model_choice} 切换到 {new_model}")
+                        self.initial_model_choice = new_model
+            except Exception as e:
+                print(f"⚠️ Qwen3-VL 分析失败，继续使用当前选择: {e}")
 
         # 🎯 【改进】反馈机制优化：既要改进弱项，也要保持强项
         feedback_context = ""
@@ -357,9 +315,33 @@ class DiffuServoV4:
         
         # 【关键改进】OPTIMIZE阶段禁用随机镜头，使用最佳方向
         if self.state == "OPTIMIZE" and self.locked_lens == "BEST_ACHIEVED":
-            core_prompt = self.brain.brainstorm_prompt(self.theme, feedback_context=feedback_context + style_context, use_random=False)
+            # 使用 Qwen3-VL 生成 Prompt（支持参考图）
+            core_prompt = self.brain.brainstorm_prompt_with_vision(
+                self.theme,
+                reference_image_path=reference_image_path,
+                feedback_context=feedback_context + style_context
+            )
+            if not core_prompt:
+                # Qwen3-VL 失败，回退到 DeepSeek
+                core_prompt = self.brain_backup.brainstorm_prompt(
+                    self.theme,
+                    feedback_context=feedback_context + style_context,
+                    use_random=False
+                )
         else:
-            core_prompt = self.brain.brainstorm_prompt(self.theme, feedback_context=feedback_context + style_context, use_random=True)                                   
+            # 使用 Qwen3-VL 进行创意 Prompt 生成
+            core_prompt = self.brain.brainstorm_prompt_with_vision(
+                self.theme,
+                reference_image_path=reference_image_path,
+                feedback_context=feedback_context + style_context
+            )
+            if not core_prompt:
+                # Qwen3-VL 失败，回退到 DeepSeek
+                core_prompt = self.brain_backup.brainstorm_prompt(
+                    self.theme,
+                    feedback_context=feedback_context + style_context,
+                    use_random=True
+                )                                   
         
         # 【改进】Prompt缓存：如果生成失败或停滞，回退到历史最佳
         if self.stagnation_count > 0 and self.best_prompt is not None:
@@ -409,7 +391,56 @@ class DiffuServoV4:
             quality_suffix = ", masterpiece, best quality, highly detailed, vibrant colors, official art"
         else:
             quality_suffix = ", 8k resolution, masterpiece, photorealistic, sharp focus, highly detailed, cinematic lighting"
-        self.params['prompt'] = f"{core_prompt}, {quality_suffix}"
+        
+        # 🎨 [改进] LoRA 智能挂载（如果有参考图，优先使用 Qwen3-VL 多模态分析）
+        try:
+            if reference_image_path:
+                # 优先使用 Qwen3-VL 进行深度视觉理解
+                print(f"🧠 [Qwen3-VL 多模态] 深度分析参考图的视觉风格...")
+                lora_rec = self.brain.recommend_lora_from_reference(
+                    reference_image_path,
+                    user_theme=self.theme
+                )
+                
+                # Qwen3-VL 失败时回退到传统多模态分析
+                if not lora_rec and self.vision_analyzer:
+                    print(f"⚠️ [回退] 使用传统多模态分析...")
+                    lora_rec = self.vision_analyzer.recommend_lora_for_reference(
+                        reference_image_path,
+                        user_theme=self.theme
+                    )
+                
+                if lora_rec:
+                    # 从推荐中提取风格 LoRA
+                    style_key = lora_rec['style_lora'].get('key')
+                    style_weight = lora_rec['style_lora'].get('weight', 0.8)
+                    
+                    # 从推荐中提取增强器
+                    enhancers = [enc['key'] for enc in lora_rec.get('enhancer_loras', [])]
+                    
+                    enhanced_prompt = self.lora_builder.build_categorized(
+                        style_key=style_key,
+                        enhancers=enhancers,
+                        base_prompt=f"{core_prompt}, {quality_suffix}",
+                        weight_override=style_weight
+                    )
+                    self.params['prompt'] = enhanced_prompt
+                    print(f"🎨 [Qwen3-VL LoRA] 已应用参考图推荐的LoRA组合")
+                else:
+                    # 多模态分析失败，回退到 LLM 推荐
+                    raise Exception("多模态分析返回结果为空")
+            else:
+                # 无参考图，使用原本的 LLM 推荐
+                enhanced_prompt = self.lora_builder.llm_select(
+                    theme=self.theme,
+                    base_prompt=f"{core_prompt}, {quality_suffix}",
+                    director=self.brain
+                )
+                self.params['prompt'] = enhanced_prompt
+                print(f"🎨 [文本LoRA] 已应用LLM推荐的LoRA选择")
+        except Exception as e:
+            print(f"⚠️ LoRA增强失败: {e}，使用原始Prompt")
+            self.params['prompt'] = f"{core_prompt}, {quality_suffix}"
         
         # 应用模型配置
         current_config = MODEL_CONFIGS[target_mode]
@@ -427,25 +458,56 @@ class DiffuServoV4:
             "sd_model_checkpoint": target_model_file
         }
         
-        # 🎨 [新增] ControlNet约束（如果有参考图）
+        # 🎨 [新增] 多重约束系统：ControlNet + IP-Adapter（如果有参考图）
         if reference_image_path:
+            # 初始化 alwayson_scripts 字典
+            if "alwayson_scripts" not in self.params:
+                self.params["alwayson_scripts"] = {}
+            
+            # 1️⃣ ControlNet: 保持构图和边缘结构
             try:
-                cn_builder = ControlNetBuilder()
-                cn_config = cn_builder.build(
+                cn_config = self.cn_builder.build(
                     reference_image=reference_image_path,
                     cn_type="canny",
-                    weight=0.8,
+                    weight=0.75,  # 中等权重，避免过度约束
                     guidance_start=0.0,
-                    guidance_end=0.8
+                    guidance_end=0.7  # 在70%处停止，为细节留出空间
                 )
-                # 将 ControlNet 配置合并到 params
                 if "alwayson_scripts" in cn_config:
-                    if "alwayson_scripts" not in self.params:
-                        self.params["alwayson_scripts"] = {}
                     self.params["alwayson_scripts"].update(cn_config["alwayson_scripts"])
-                print(f"🎨 ControlNet 已激活: type=canny, weight=0.8, ref={reference_image_path}")
+                print(f"🎨 ControlNet已激活: type=canny, weight=0.75")
             except Exception as e:
-                print(f"⚠️ ControlNet 激活失败: {e}，将继续使用纯文本约束")
+                print(f"⚠️ ControlNet激活失败: {e}")
+            
+            # 2️⃣ IP-Adapter: 保持人脸特征（如果是人像主题）
+            try:
+                # 检测是否为人像相关主题
+                theme_lower = self.theme.lower()
+                is_portrait = any(kw in theme_lower for kw in 
+                    ["person", "girl", "boy", "woman", "man", "portrait", "face", "character"])
+                
+                if is_portrait:
+                    ipa_config = self.ipadapter_builder.build(
+                        reference_image=reference_image_path,
+                        model="faceid_plusv2",  # 使用最强的 FaceID Plus V2
+                        weight=0.85,  # 高权重确保人脸保真
+                        start=0.0,
+                        end=0.8  # 在80%处停止
+                    )
+                    if "alwayson_scripts" in ipa_config:
+                        # 深度合并 forge_additional_modules
+                        for key, value in ipa_config["alwayson_scripts"].items():
+                            if key in self.params["alwayson_scripts"]:
+                                # 如果已存在，合并 args 数组
+                                if "args" in value and "args" in self.params["alwayson_scripts"][key]:
+                                    self.params["alwayson_scripts"][key]["args"].extend(value["args"])
+                            else:
+                                self.params["alwayson_scripts"][key] = value
+                    print(f"🎭 IP-Adapter已激活: model=FaceID_PlusV2, weight=0.85")
+                else:
+                    print(f"ℹ️ 非人像主题，跳过IP-Adapter")
+            except Exception as e:
+                print(f"⚠️ IP-Adapter激活失败: {e}")
         
         # 📊 状态日志
         hr_status = "[HR ON]" if self.params.get('enable_hr') else "[HR OFF]"
@@ -506,171 +568,364 @@ class DiffuServoV4:
         return None
     
     def run(self, target_score=None, max_iterations=None, reference_image_path=None):
-        # 更新参考图路径（如果提供）
+        """
+        【更新】使用 Optuna TPE 优化器进行参数优化（替代旧的 PID run() 方法）
+        
+        新特性：
+        - 贝叶斯优化：快速收敛，5-10 次试验内通常达到最优
+        - 智能剪枝：自动过滤低质量结果
+        - 多参数同时优化：支持 cfg、steps、hr 等
+        - 参考图支持：集成人物一致性约束
+        
+        Args:
+            target_score: 目标分数（默认使用 self.target_score）
+            max_iterations: 最大迭代次数 -> 映射为 n_trials（默认 5-10）
+            reference_image_path: 参考图路径
+        
+        Returns:
+            dict: 优化结果 {best_params, best_score, n_trials, trials_summary}
+        """
+        # 更新配置
+        if target_score is not None:
+            self.target_score = float(target_score)
+        if reference_image_path is not None:
+            self.reference_image_path = reference_image_path
+        
+        # 【映射】max_iterations -> n_trials（推荐 5-10）
+        if max_iterations is None:
+            n_trials = 8  # 默认 8 次试验
+        else:
+            n_trials = max(3, min(15, max_iterations // 2))
+        
+        print("\n" + "="*70)
+        print(f"🚀 DiffuServo V4 启动：Optuna TPE 优化模式")
+        print(f"   试验次数: {n_trials}")
+        print(f"   目标分数: {self.target_score}")
+        if self.reference_image_path:
+            print(f"   参考图: {self.reference_image_path}")
+        print("="*70)
+        
+        # 【转发】调用新的 Optuna 优化方法
+        result = self.run_with_optuna(
+            n_trials=n_trials,
+            target_score=self.target_score,
+            reference_image_path=self.reference_image_path,
+            enable_pruning=True
+        )
+        
+        return result
+    
+
+
+
+    def run_with_optuna(
+        self,
+        n_trials: int = 5,
+        target_score: float = None,
+        reference_image_path: str = None,
+        enable_pruning: bool = True
+    ):
+        """
+        使用 Optuna TPE 优化器进行参数优化（替代 PID）
+        
+        Args:
+            n_trials: 优化试验次数（建议 5-10）
+            target_score: 目标分数（可选，用于约束）
+            reference_image_path: 参考图路径
+            enable_pruning: 是否启用智能剪枝
+        
+        Returns:
+            dict: 优化结果
+        """
+        # 更新参考图路径
         if reference_image_path is not None:
             self.reference_image_path = reference_image_path
         
         if target_score is not None:
             self.target_score = float(target_score)
-        if max_iterations is not None:
-            self.max_iterations = int(max_iterations)
-
+        
         # 🎯 意图检测：识别"保持不变"需求
         keep_keywords = ["保持", "不变", "维持", "固定", "锁定", "一致", "keep", "unchanged", "maintain", "consistent"]
         if self.reference_image_path and any(keyword in self.theme.lower() for keyword in keep_keywords):
             self.keep_unchanged_intent = True
-            self.reference_match_min = 0.80  # 提升硬约束到80%
-            self.reference_controlnet_weight = 1.5  # 提升ControlNet权重到1.5
-            print("🔒 检测到\"保持不变\"意图，已提升参考图约束强度")
+            self.reference_match_min = 0.80
+            self.reference_controlnet_weight = 1.5
+            print("🔒 检测到\"保持不变\"意图，已强化参考图约束")
             print(f"   - ControlNet权重: 1.0 → 1.5")
             print(f"   - 参考匹配阈值: 0.70 → 0.80")
-
-        print("🚀 DiffuServo V4 启动：智能自适应控制（自动早停）")
+        
+        print("🚀 DiffuServo V4 启动：Optuna TPE 优化模式")
+        print(f"   优化试验次数: {n_trials}")
         print(f"   目标分数: {self.target_score}")
-        print(f"   最大迭代: {self.max_iterations}")
         if self.reference_image_path:
             print(f"   参考图: {self.reference_image_path}")
+        print(f"   智能剪枝: {'启用' if enable_pruning else '禁用'}")
         
-        converged = False
-        early_stopped = False
+        # 定义参数空间
+        param_space = self._get_optuna_param_space()
         
-        for self.iteration in range(1, self.max_iterations + 1):
-            if self.iteration % self.heartbeat_interval == 0:
-                if not check_forge_health():
-                    print("💥 Forge 健康检查失败，提前停止")
-                    break
-
-            # 🎯 【关键改动】准备反馈信息：将前一次迭代的评分传给DeepSeek
-            prev_score = None
-            prev_feedback = None
-            if self.iteration > 1 and len(self.history) > 0:
-                prev_entry = self.history[-1]
-                prev_score = prev_entry['score']
-                # 构建反馈：识别最弱的维度进行改进
-                scores = {
-                    'Concept': prev_entry['concept'],
-                    'Quality': prev_entry['quality'],
-                    'Aesthetics': prev_entry['aesthetics'],
-                    'Reasonableness': prev_entry['reasonableness']
-                }
-                weakest = min(scores, key=scores.get)
-                prev_feedback = f"Focus on improving {weakest} (currently {scores[weakest]:.2f})"
-                
-                # 【改进】同时更新各维度最佳值
-                for dim_name, dim_score in scores.items():
-                    key = dim_name.lower()
-                    if key not in self.best_dimensions or dim_score > self.best_dimensions[key]:
-                        self.best_dimensions[key] = dim_score
-
-            img_path = self.generate(prev_score=prev_score, prev_feedback=prev_feedback, best_dimensions=self.best_dimensions, reference_image_path=self.reference_image_path)
-            if not img_path:
-                continue
-            
-            # 🎯 固定权重：保证评分的可比性
-            concept_weight = 0.5  # 所有阶段使用统一权重
-            
-            res = rate_image(img_path, self.theme, concept_weight=concept_weight, reference_image_path=self.reference_image_path)
-            if not isinstance(res, dict) or 'final_score' not in res:
-                print("⚠️ 评分失败，跳过")
-                continue
-            
-            current_score = res.get('final_score', 0)
-            concept = res.get('concept_score', 0)
-            quality = res.get('quality_score', 0)
-            aesthetics = res.get('aesthetics_score', 0)
-            reasonableness = res.get('reasonableness_score', 0)
-            
-            # 参考图维度（如果提供了参考图）
-            reference_match = res.get('reference_match_score', None)
-            style_consistency = res.get('style_consistency', None)
-            pose_similarity = res.get('pose_similarity', None)
-            composition_match = res.get('composition_match', None)
-            character_consistency = res.get('character_consistency', None)
-            
-            # 安全检查：防止 -1.0 污染 Buffer
-            if current_score < 0:
-                print("⚠️ 检测到无效分数，跳过梯度更新")
-                continue
-
-            history_entry = {
-                'iter': self.iteration,
-                'score': current_score,
-                'concept': concept,
-                'quality': quality,
-                'aesthetics': aesthetics,
-                'reasonableness': reasonableness,
-                'state': self.state,
-                'image_path': img_path,
-                'params_summary': {
-                    'steps': self.params['steps'],
-                    'cfg_scale': self.params['cfg_scale'],
-                    'enable_hr': self.params['enable_hr'],
-                    'hr_scale': self.params['hr_scale'],
-                    'hr_second_pass_steps': self.params['hr_second_pass_steps'],
-                    'seed': self.params['seed']
-                }
+        # 创建优化器（带约束）
+        constraints = {}
+        if self.reference_image_path:
+            # 如果有参考图，添加硬约束
+            constraints = {
+                "character_consistency": {"min": 0.60},  # 人物一致性最低 0.6
+                "pose_similarity": {"min": 0.85}          # 姿态相似度最低 0.85
             }
-            
-            # 添加参考图维度（如果有）
-            if reference_match is not None:
-                history_entry['reference_match'] = reference_match
-                history_entry['style_consistency'] = style_consistency
-                history_entry['pose_similarity'] = pose_similarity
-                history_entry['composition_match'] = composition_match
-                history_entry['character_consistency'] = character_consistency
-            
-            self.history.append(history_entry)
-            
-            self.score_buffer.append(current_score)
-            if len(self.score_buffer) > 5:
-                self.score_buffer.pop(0)
-            
-            print(f"📊 评分: 总{current_score:.2f} (内容{concept:.2f} | 画质{quality:.2f})", end="")
-            if reference_match is not None:
-                print(f" | 参考图{reference_match:.2f}", end="")
-            print()
-            if reference_match is not None:
-                print(
-                    "    🧩 参考图分解: "
-                    f"风格{style_consistency:.2f} | 姿态{pose_similarity:.2f} | "
-                    f"构图{composition_match:.2f} | 角色{character_consistency:.2f}"
-                )
-            
-            if self.state_transition(current_score, concept, quality, aesthetics=aesthetics, reasonableness=reasonableness):
-                print(f" → 🎯 达到目标！")
-                converged = True
-                break
-            else:
-                print()
-            
-            self.adaptive_control(res)
-            
-            if self.check_convergence(current_score):
-                early_stopped = True
-                break
-            
-            time.sleep(1)
         
-        self._print_final_report(converged, early_stopped)
-    
-    def _print_final_report(self, converged, early_stopped):
-        print("\n" + "="*70)
-        if converged:
-            print("✅ 结果：达到目标分数")
-        elif early_stopped:
-            print("⏸️ 结果：早停触发（收敛判定）")
+        if constraints:
+            optimizer = OptunaParameterOptimizer_WithConstraints(
+                n_trials=n_trials,
+                n_startup_trials=min(2, n_trials // 2),
+                pruning_enabled=enable_pruning,
+                constraints=constraints
+            )
         else:
-            print("⏹️ 结果：达到最大迭代次数")
+            optimizer = OptunaParameterOptimizer(
+                n_trials=n_trials,
+                n_startup_trials=min(2, n_trials // 2),
+                pruning_enabled=enable_pruning
+            )
         
-        print("="*70)
-        print(f"🏆 最优分数: {self.best_score:.2f}")
+        # 记录试验次数，供日志显示使用
+        self._optuna_n_trials = n_trials
         
-        if self.best_score > 0:
-            best_iter_list = [h for h in self.history if h['score'] == self.best_score]
-            if best_iter_list:
-                best_entry = best_iter_list[0]
-                print(f"📍 最优方案来自第 {best_entry['iter']} 代")
-                print(f"💾 最优图片路径: {best_entry.get('image_path', 'N/A')}")
+        # 【优化】预生成提示词缓存，避免 objective_fn 中重复调用 brainstorm_prompt
+        base_prompt = self.brain.brainstorm_prompt(
+            base_theme=self.theme,
+            feedback_context="",
+            use_random=False
+        )
         
-        print("="*70)
+        if self.reference_image_path:
+            # 参考图约束强化：确保模型知道必须保持角色一致性
+            constraint_enhancement = (
+                "CRITICAL: Keep the character's face, facial features, and overall appearance UNCHANGED. "
+                "Only modify clothing/outfit. Maintain exact same character identity and facial structure."
+            )
+            self._cached_prompt = f"{base_prompt}\n[CONSTRAINT] {constraint_enhancement}"
+        else:
+            self._cached_prompt = base_prompt
 
+        # 执行优化
+        result = optimizer.optimize(
+            objective_fn=self._optuna_objective_fn,
+            param_space=param_space,
+            direction="maximize",
+            study_name=f"pygmalion_{self.project_id}",
+            show_progress=True
+        )
+        
+        # 打印最终报告
+        self._print_optuna_final_report(result, optimizer)
+        
+        return result
+    
+    def _get_optuna_param_space(self) -> Dict[str, Dict[str, Any]]:
+        """
+        定义 Optuna 的参数搜索空间
+        
+        Returns:
+            dict: 参数空间定义
+        """
+        # 基础参数空间
+        space = {
+            "cfg_scale": {
+                "type": "float",
+                "low": 1.5 if self.params.get('model', '').endswith('turbo.safetensors') else 6.0,
+                "high": 2.5 if self.params.get('model', '').endswith('turbo.safetensors') else 10.0,
+                "step": 0.1
+            },
+            "steps": {
+                "type": "int",
+                "low": 4,
+                "high": 8 if self.params.get('model', '').endswith('turbo.safetensors') else 32
+            }
+        }
+        
+        # 如果启用 HR，添加 HR 相关参数
+        if self.params.get('enable_hr'):
+            space.update({
+                "hr_scale": {
+                    "type": "float",
+                    "low": 1.3,
+                    "high": 2.0,
+                    "step": 0.1
+                },
+                "hr_second_pass_steps": {
+                    "type": "int",
+                    "low": 0,
+                    "high": 10
+                }
+            })
+        
+        # 如果有参考图，添加 ControlNet 权重参数
+        if self.reference_image_path:
+            space.update({
+                "controlnet_weight": {
+                    "type": "float",
+                    "low": 0.5,
+                    "high": 0.75  # 进一步降低：0.75最优，避免过度约束破坏人物特征
+                }
+            })
+        
+        return space
+    
+    def _optuna_objective_fn(self, trial, suggested_params: Dict[str, Any]) -> float:
+        """
+        Optuna 的目标函数：生成图片 + 评分
+        
+        Args:
+            trial: Optuna Trial 对象
+            suggested_params: Optuna 建议的参数
+        
+        Returns:
+            float: 最终分数
+        """
+        # 更新迭代计数
+        self.iteration = trial.number + 1
+        
+        # 【优化】使用预生成的提示词缓存（在 run_with_optuna 中已生成）
+        # 确保在所有试验中使用相同的提示词，只改变超参数
+        
+        # 合并参数
+        current_params = self.params.copy()
+        current_params.update({
+            "cfg_scale": suggested_params["cfg_scale"],
+            "steps": suggested_params["steps"],
+            "prompt": self._cached_prompt,
+            "seed": random.randint(1, 9999999999)  # 每次随机 seed
+        })
+        
+        # 更新 HR 参数（如果有）
+        if "hr_scale" in suggested_params:
+            current_params["hr_scale"] = suggested_params["hr_scale"]
+        if "hr_second_pass_steps" in suggested_params:
+            current_params["hr_second_pass_steps"] = suggested_params["hr_second_pass_steps"]
+        
+        # 更新 ControlNet 权重（如果有参考图）
+        if self.reference_image_path and "controlnet_weight" in suggested_params:
+            self.reference_controlnet_weight = suggested_params["controlnet_weight"]
+        
+        # 更新当前参数
+        self.params = current_params
+        
+        # 生成图片
+        total_trials = getattr(self, "_optuna_n_trials", None)
+        if total_trials is None:
+            total_trials = len(trial.study.trials)
+        print(f"\n🔬 Trial {self.iteration}/{total_trials}")
+        print(f"   参数: cfg={suggested_params['cfg_scale']:.1f}, steps={suggested_params['steps']}")
+        if "controlnet_weight" in suggested_params:
+            print(f"   ControlNet权重: {suggested_params['controlnet_weight']:.2f}")
+        
+        img_path = self.generate(
+            prev_score=None,
+            prev_feedback=None,
+            best_dimensions={},
+            reference_image_path=self.reference_image_path
+        )
+        
+        if not img_path:
+            print("❌ 生成失败，返回最低分")
+            return 0.0
+        
+        # 评分
+        concept_weight = 0.5
+        res = rate_image(
+            img_path,
+            self.theme,
+            concept_weight=concept_weight,
+            reference_image_path=self.reference_image_path
+        )
+        
+        if not isinstance(res, dict) or 'final_score' not in res:
+            print("❌ 评分失败，返回最低分")
+            return 0.0
+        
+        final_score = res.get('final_score', 0.0)
+        
+        # 记录历史
+        history_entry = {
+            'iter': self.iteration,
+            'score': final_score,
+            'concept': res.get('concept_score', 0),
+            'quality': res.get('quality_score', 0),
+            'aesthetics': res.get('aesthetics_score', 0),
+            'reasonableness': res.get('reasonableness_score', 0),
+            'image_path': img_path,
+            'params_summary': suggested_params.copy()
+        }
+        
+        # 添加参考图维度
+        if self.reference_image_path:
+            history_entry.update({
+                'reference_match': res.get('reference_match_score'),
+                'style_consistency': res.get('style_consistency'),
+                'pose_similarity': res.get('pose_similarity'),
+                'composition_match': res.get('composition_match'),
+                'character_consistency': res.get('character_consistency')
+            })
+        
+        self.history.append(history_entry)
+        
+        # 更新最优记录
+        if final_score > self.best_score:
+            self.best_score = final_score
+            self.best_params = current_params.copy()
+            print(f"🎯 新的最优分数: {final_score:.3f}")
+        
+        # 打印详细评分
+        print(f"📊 评分: {final_score:.3f} ", end="")
+        print(f"(概念{res.get('concept_score', 0):.2f} | 画质{res.get('quality_score', 0):.2f})", end="")
+        if self.reference_image_path:
+            print(f" | 参考{res.get('reference_match_score', 0):.2f}", end="")
+            char_cons = res.get('character_consistency', 0)
+            pose_sim = res.get('pose_similarity', 0)
+            print(f" (角色{char_cons:.2f}, 姿态{pose_sim:.2f})", end="")
+        print()
+        
+        # 检查约束剪枝（参考图场景下强制执行）
+        if self.reference_image_path:
+            char_cons = res.get('character_consistency', 1.0)
+            pose_sim = res.get('pose_similarity', 1.0)
+            
+            # 【改进】提高人物一致性要求从0.60→0.70，确保角色特征清晰保留
+            if char_cons < 0.70:
+                print(f"✂️ 剪枝: 人物一致性过低 ({char_cons:.2f} < 0.70)")
+                raise optuna.TrialPruned()
+            
+            if pose_sim < 0.80:
+                print(f"✂️ 剪枝: 姿态相似度过低 ({pose_sim:.2f} < 0.80)")
+                raise optuna.TrialPruned()
+        
+        return final_score
+    
+    def _print_optuna_final_report(self, result: Dict, optimizer):
+        """打印 Optuna 优化的最终报告"""
+        print("\n" + "="*70)
+        print("✅ Optuna TPE 优化完成")
+        print("="*70)
+        print(f"🏆 最优分数: {result['best_score']:.3f}")
+        print(f"📍 最优参数: {result['best_params']}")
+        print(f"🔬 完成试验数: {result['n_trials']}")
+        
+        # 找到最优的历史记录
+        if self.history:
+            best_entry = max(self.history, key=lambda x: x['score'])
+            print(f"💾 最优图片路径: {best_entry.get('image_path', 'N/A')}")
+            print(f"📊 最优评分详情:")
+            print(f"   - 概念: {best_entry.get('concept', 0):.2f}")
+            print(f"   - 画质: {best_entry.get('quality', 0):.2f}")
+            if 'character_consistency' in best_entry:
+                print(f"   - 人物一致性: {best_entry.get('character_consistency', 0):.2f}")
+                print(f"   - 姿态相似度: {best_entry.get('pose_similarity', 0):.2f}")
+        
+        # 参数重要性分析
+        importances = optimizer.get_param_importances()
+        if importances:
+            print(f"\n📈 参数重要性排序:")
+            for param, importance in sorted(importances.items(), key=lambda x: x[1], reverse=True):
+                print(f"   {param}: {importance:.3f}")
+        
+        print("="*70)

@@ -13,6 +13,9 @@ torchvision>=0.15.0
 transformers>=4.30.0
 diffusers>=0.21.0
 
+# 超参数优化（Optuna TPE）
+optuna>=3.0.0
+
 # CLIP 模型支持（参考图功能）
 # transformers 已包含 CLIP 支持，无需额外安装
 
